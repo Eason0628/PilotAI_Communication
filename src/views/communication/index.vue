@@ -1,0 +1,1347 @@
+<template>
+    <div class="pilot-shell">
+        <aside class="session-sidebar" :class="{ collapsed: sidebarCollapsed }">
+            <div class="brand-row">
+                <div v-if="!sidebarCollapsed" class="brand">
+                    <strong>PilotAI</strong>
+                    <span class="online-dot" :class="{ online: socketState === 'CONNECTED' }" />
+                </div>
+
+                <a-tooltip :title="sidebarCollapsed ? '展开' : '收起'">
+                    <button class="icon-button small sidebar-toggle-button"
+                        :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'" @click="toggleSidebar">
+                        <ArrowRightOutlined v-if="sidebarCollapsed" />
+                        <ArrowLeftOutlined v-else />
+                    </button>
+                </a-tooltip>
+            </div>
+
+            <a-tooltip :title="sidebarCollapsed ? '新建对话' : null">
+                <a-button block class="new-chat-button" :loading="creatingSession" :disabled="creatingSession"
+                    @click="handleNewConversation">
+                    <template #icon>
+                        <PlusOutlined />
+                    </template>
+                    <span v-if="!sidebarCollapsed">新建对话</span>
+                </a-button>
+            </a-tooltip>
+
+            <!-- 今天和最近共用一个滚动区，避免出现两个嵌套滚动条。 -->
+            <div v-show="!sidebarCollapsed" class="session-scroll">
+                <a-spin :spinning="sessionListLoading">
+                    <section class="session-group">
+                        <h3>今天</h3>
+
+                        <button v-for="session in todaySessions" :key="session.session_key" class="session-item" :class="{
+                            active:
+                                session.session_key === activeSessionKey,
+                        }" @click="selectSession(session.session_key)">
+                            <span class="session-title">
+                                {{ session.title || '未命名会话' }}
+                            </span>
+                            <span class="session-meta">
+                                {{ formatSessionTime(session.updated_at) }}
+                            </span>
+                        </button>
+
+                        <div v-if="!sessionListLoading && todaySessions.length === 0" class="empty-group">
+                            暂无会话
+                        </div>
+                    </section>
+
+                    <section class="session-group recent-group">
+                        <h3>最近</h3>
+
+                        <button v-for="session in recentSessions" :key="session.session_key" class="session-item"
+                            :class="{
+                                active:
+                                    session.session_key === activeSessionKey,
+                            }" @click="selectSession(session.session_key)">
+                            <span class="session-title">
+                                {{ session.title || '未命名会话' }}
+                            </span>
+                            <span class="session-meta">
+                                {{ formatSessionTime(session.updated_at) }}
+                            </span>
+                        </button>
+
+                        <div v-if="!sessionListLoading && recentSessions.length === 0" class="empty-group">
+                            暂无会话
+                        </div>
+                    </section>
+                </a-spin>
+            </div>
+
+            <div class="sidebar-footer">
+                <span v-if="!sidebarCollapsed" class="connection-label">
+                    {{
+                        socketState === 'CONNECTED'
+                            ? '已连接'
+                            : socketState === 'CONNECTING'
+                                ? '连接中'
+                                : '未连接'
+                    }}
+                </span>
+
+                <a-tooltip title="连接设置">
+                    <button class="icon-button settings-button" @click="openLogin(false)">
+                        <SettingOutlined />
+                    </button>
+                </a-tooltip>
+            </div>
+        </aside>
+
+        <main class="chat-panel">
+            <header class="chat-header">
+                <div>
+                    <div class="chat-title">
+                        {{
+                            isNewSessionDraft
+                                ? '新对话'
+                                : currentSession?.title || 'PilotAI'
+                        }}
+                    </div>
+                    <div class="chat-subtitle">
+                        {{
+                            sessionStatus === 'RUNNING'
+                                ? 'AI 正在处理...'
+                                : socketState === 'CONNECTED'
+                                    ? '服务已连接'
+                                    : '服务未连接'
+                        }}
+                    </div>
+                </div>
+            </header>
+
+            <div ref="messageListRef" class="message-list" @scroll="handleMessageScroll">
+                <a-spin :spinning="detailLoading">
+                    <div v-if="messages.length === 0 && !detailLoading" class="welcome-state">
+                        <div class="welcome-icon">
+                            <RobotOutlined />
+                        </div>
+                        <h2>
+                            {{
+                                isNewSessionDraft
+                                    ? '开始一个新对话'
+                                    : '你好，我是 PilotAI'
+                            }}
+                        </h2>
+                        <p>
+                            {{
+                                isNewSessionDraft
+                                    ? '输入你的 CAE 仿真需求，开始新的会话。'
+                                    : '请选择左侧会话，或点击“新建对话”。'
+                            }}
+                        </p>
+                    </div>
+
+                    <div v-for="item in messages" :key="item.local_key" class="message-row" :class="item.role">
+                        <a-avatar v-if="item.role === 'agent'" class="message-avatar agent-avatar">
+                            <template #icon>
+                                <RobotOutlined />
+                            </template>
+                        </a-avatar>
+
+                        <div class="message-bubble" :class="{ failed: item.failed }">
+                            <div class="message-content">
+                                {{ item.content }}
+                                <span v-if="item.streaming" class="stream-cursor" />
+                            </div>
+
+                            <div v-if="item.has_tool_calls" class="tool-call-tip">
+                                正在调用工具
+                            </div>
+                        </div>
+
+                        <a-avatar v-if="item.role === 'user'" class="message-avatar user-avatar">
+                            <template #icon>
+                                <UserOutlined />
+                            </template>
+                        </a-avatar>
+                    </div>
+                </a-spin>
+            </div>
+
+            <footer class="composer-wrapper">
+                <div class="composer">
+                    <textarea v-model="inputText" class="composer-input" placeholder="我是英特仿真助手，请输入 CAE 仿真需求"
+                        :disabled="sending" @keydown="handleInputKeydown" />
+
+                    <div class="composer-actions">
+                        <a-tooltip title="语音功能待接入">
+                            <button class="composer-icon-button" disabled>
+                                <AudioOutlined />
+                            </button>
+                        </a-tooltip>
+
+                        <span class="input-hint">
+                            Enter 发送，Shift+Enter 换行
+                        </span>
+
+                        <a-tooltip :title="socketState === 'CONNECTED'
+                            ? '发送'
+                            : '发送时将自动重新连接'
+                            ">
+                            <button class="send-button" :disabled="!canSend" @click="sendMessage">
+                                <SendOutlined />
+                            </button>
+                        </a-tooltip>
+                    </div>
+                </div>
+            </footer>
+        </main>
+
+        <PilotLoginModal v-model:open="loginModalOpen" :required="loginRequired" @connected="handleLoginConnected" />
+    </div>
+</template>
+
+<script setup>
+import {
+    computed,
+    nextTick,
+    onBeforeUnmount,
+    onMounted,
+    ref,
+} from 'vue'
+import { message } from 'ant-design-vue'
+import {
+    AudioOutlined,
+    PlusOutlined,
+    RobotOutlined,
+    SendOutlined,
+    SettingOutlined,
+    UserOutlined,
+    ArrowLeftOutlined,
+    ArrowRightOutlined,
+} from '@ant-design/icons-vue'
+import PilotLoginModal from '../../components/PilotLoginModal.vue'
+import {
+    createSession,
+    getSessionDetail,
+    getSessions,
+} from '../../api/pilotai'
+import {
+    isUnauthorizedError,
+    restoreApiBaseUrl,
+    setApiBaseUrl,
+} from '../../api/http'
+import {
+    DEFAULT_SERVICE_IP,
+    DEFAULT_SERVICE_PORT,
+    STORAGE_KEYS,
+    buildApiBaseUrl,
+    buildWsUrl,
+} from '../../constants/storage'
+import { pilotSocket } from '../../service/pilotSocket.js'
+
+
+const sessions = ref([])
+const activeSessionKey = ref(null)
+const messages = ref([])
+const inputText = ref('')
+const sessionStatus = ref('IDLE')
+const socketState = ref('DISCONNECTED')
+const sessionListLoading = ref(false)
+const detailLoading = ref(false)
+const sending = ref(false)
+const creatingSession = ref(false)
+const loginModalOpen = ref(false)
+const loginRequired = ref(false)
+const isNewSessionDraft = ref(false)
+const messageListRef = ref(null)
+const followBottom = ref(true)
+const sidebarCollapsed = ref(false)
+
+let detailRequestSequence = 0
+let unsubscribeSocketMessage
+let unsubscribeSocketState
+let scrollFrame = 0
+let createSessionPromise = null
+let socketConnectPromise = null
+
+const todaySessions = computed(() =>
+    sessions.value.filter((item) => item.message_type === 1),
+)
+
+/**
+ * 除 message_type=1 外均归入“最近”，避免后端新增类型后数据直接消失。
+ */
+const recentSessions = computed(() =>
+    sessions.value.filter((item) => item.message_type !== 1),
+)
+
+const currentSession = computed(() =>
+    sessions.value.find(
+        (item) => item.session_key === activeSessionKey.value,
+    ),
+)
+
+const canSend = computed(() => {
+    return (
+        inputText.value.trim().length > 0 &&
+        !sending.value &&
+        !creatingSession.value
+    )
+})
+
+function normalizeHistoryMessages(historyMessages) {
+    return historyMessages.map((item, index) => ({
+        ...item,
+        local_key:
+            item.local_key ??
+            `${item.role}-${item.message_id}-${item.created_at}-${index}`,
+        streaming: false,
+    }))
+}
+
+function generateClientMessageId() {
+    const randomPart =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+            ? crypto.randomUUID()
+            : Math.random().toString(36).slice(2)
+
+    return `cli_${Date.now()}_${randomPart}`
+}
+
+function formatSessionTime(value) {
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) {
+        return ''
+    }
+
+    return new Intl.DateTimeFormat('zh-CN', {
+        hour: '2-digit',
+        minute: '2-digit',
+    }).format(date)
+}
+
+function handleMessageScroll() {
+    const element = messageListRef.value
+    if (!element) return
+
+    const distanceToBottom =
+        element.scrollHeight - element.scrollTop - element.clientHeight
+    followBottom.value = distanceToBottom < 120
+}
+
+function scrollToBottom(force = false) {
+    if (scrollFrame) {
+        cancelAnimationFrame(scrollFrame)
+    }
+
+    void nextTick(() => {
+        scrollFrame = requestAnimationFrame(() => {
+            const element = messageListRef.value
+            if (!element) return
+
+            if (force || followBottom.value) {
+                element.scrollTop = element.scrollHeight
+            }
+        })
+    })
+}
+
+function openLogin(required = false) {
+    loginRequired.value = required
+    loginModalOpen.value = true
+}
+
+function toggleSidebar() {
+    sidebarCollapsed.value = !sidebarCollapsed.value
+}
+
+async function ensureSocketConnected() {
+    if (pilotSocket.isOpen) {
+        return
+    }
+
+    // 页面中的“新建会话”和“发送消息”可能几乎同时触发连接恢复，
+    // 复用同一个 Promise，避免创建多个 WebSocket。
+    if (socketConnectPromise) {
+        return socketConnectPromise
+    }
+
+    const token = sessionStorage.getItem(STORAGE_KEYS.accessToken)
+    const ip =
+        sessionStorage.getItem(STORAGE_KEYS.serviceIp) ??
+        DEFAULT_SERVICE_IP
+    const port =
+        sessionStorage.getItem(STORAGE_KEYS.servicePort) ??
+        DEFAULT_SERVICE_PORT
+
+    if (!token) {
+        throw new Error('缺少登录 Token。')
+    }
+
+    socketConnectPromise = pilotSocket.connect(
+        buildWsUrl(ip, port, token),
+    )
+
+    try {
+        await socketConnectPromise
+    } finally {
+        socketConnectPromise = null
+    }
+}
+
+async function loadSessionListOnly() {
+    const list = await getSessions()
+    sessions.value = list
+    return list
+}
+
+async function loadSessionsAndOpenDefaultConversation(forceNew = false) {
+    sessionListLoading.value = true
+
+    try {
+        const list = await loadSessionListOnly()
+
+        /**
+         * 首次进入 AI 对话页或重新登录后：
+         * 1. 左侧仍展示服务端已有的历史会话；
+         * 2. 不再自动 selectSession(list[0].session_key)；
+         * 3. 直接 POST /dp/sessions 创建一个真实的新会话，并在右侧进入空白新对话。
+         *
+         * 从齿轮打开设置并确认时，如果仍是当前用户且当前会话还存在，
+         * 则保持当前会话，避免每次修改模型都额外创建一个空会话。
+         */
+        const currentSessionStillExists =
+            activeSessionKey.value &&
+            list.some(
+                (item) => item.session_key === activeSessionKey.value,
+            )
+
+        if (forceNew || !currentSessionStillExists) {
+            await createAndActivateSession()
+        }
+    } catch (error) {
+        if (isUnauthorizedError(error)) {
+            sessionStorage.removeItem(STORAGE_KEYS.accessToken)
+            openLogin(true)
+            return
+        }
+
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '会话列表加载失败。',
+        )
+    } finally {
+        sessionListLoading.value = false
+    }
+}
+
+async function selectSession(sessionKey) {
+    if (
+        detailLoading.value &&
+        activeSessionKey.value === sessionKey
+    ) {
+        return
+    }
+
+    activeSessionKey.value = sessionKey
+    isNewSessionDraft.value = false
+    detailLoading.value = true
+    messages.value = []
+
+    const requestSequence = ++detailRequestSequence
+
+    try {
+        const detail = await getSessionDetail(sessionKey)
+
+        // 防止用户快速切换时，旧请求后返回并覆盖新会话。
+        if (
+            requestSequence !== detailRequestSequence ||
+            activeSessionKey.value !== sessionKey
+        ) {
+            return
+        }
+
+        messages.value = normalizeHistoryMessages(detail.messages ?? [])
+        sessionStatus.value = detail.status
+        followBottom.value = true
+        scrollToBottom(true)
+    } catch (error) {
+        if (isUnauthorizedError(error)) {
+            openLogin(true)
+            return
+        }
+
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '会话详情加载失败。',
+        )
+    } finally {
+        if (requestSequence === detailRequestSequence) {
+            detailLoading.value = false
+        }
+    }
+}
+
+function updateSessionStatus(sessionKey, status) {
+    const target = sessions.value.find(
+        (item) => item.session_key === sessionKey,
+    )
+    if (target) {
+        target.status = status
+    }
+
+    if (activeSessionKey.value === sessionKey) {
+        sessionStatus.value = status
+    }
+}
+
+function ensureStreamingAgentMessage(event) {
+    const localKey = `agent-${event.message_id}`
+    let target = messages.value.find(
+        (item) => item.local_key === localKey,
+    )
+
+    if (!target) {
+        target = {
+            message_id: event.message_id,
+            correlation_id: event.message_id,
+            local_key: localKey,
+            role: 'agent',
+            content: '',
+            created_at: new Date().toISOString(),
+            streaming: true,
+        }
+        messages.value.push(target)
+    }
+
+    return target
+}
+
+function handleSocketMessage(event) {
+    if (event.type === 'session.status.changed') {
+        updateSessionStatus(event.session_key, event.status)
+
+        if (
+            event.session_key === activeSessionKey.value &&
+            event.status === 'IDLE'
+        ) {
+            sending.value = false
+        }
+        return
+    }
+
+    // 当前页面只渲染选中会话。其他会话切回时再查询完整历史。
+    if (
+        event.session_key &&
+        event.session_key !== activeSessionKey.value
+    ) {
+        return
+    }
+
+    if (event.type === 'agent.message.delta') {
+        const target = ensureStreamingAgentMessage(event)
+        target.content += event.content
+        target.streaming = true
+        scrollToBottom()
+        return
+    }
+
+    if (event.type === 'stream_end') {
+        const target = messages.value.find(
+            (item) => item.local_key === `agent-${event.message_id}`,
+        )
+        if (target) {
+            target.streaming = false
+        }
+        return
+    }
+
+    if (event.type === 'agent.message.final') {
+        const target = ensureStreamingAgentMessage(event)
+
+        // final 是服务端最终权威文本，直接覆盖 delta 累积结果。
+        target.content = event.content
+        target.streaming = false
+        sending.value = false
+        scrollToBottom()
+
+        // 不重新查询详情驱动本次消息渲染，只静默刷新左侧列表。
+        void loadSessionListOnly().catch(() => undefined)
+        return
+    }
+
+    if (event.type === 'error') {
+        sending.value = false
+        message.error(
+            typeof event.message === 'string'
+                ? event.message
+                : 'AI 服务返回错误。',
+        )
+    }
+}
+
+function normalizeCreatedSession(createdSession) {
+    const createdAt = createdSession.created_at
+        ? createdSession.created_at.replace(/(\.\d{3})\d+$/, '$1')
+        : new Date().toISOString()
+
+    return {
+        session_key: createdSession.session_key,
+        title: createdSession.title || '新对话',
+        status: createdSession.status || 'IDLE',
+        bound_client_instance_id:
+            createdSession.bound_client_instance_id ?? null,
+        updated_at: createdAt,
+        message_count: 0,
+        pending_user_turn: false,
+        message_type: 1,
+    }
+}
+
+/**
+ * 调用 POST /dp/sessions 创建真实会话，并立即切换到该会话。
+ * createSessionPromise 用来防止用户连续点击“新建对话”时重复创建。
+ */
+async function createAndActivateSession() {
+    if (createSessionPromise) {
+        return createSessionPromise
+    }
+
+    createSessionPromise = (async () => {
+        creatingSession.value = true
+        detailRequestSequence += 1
+
+        const previousState = {
+            activeSessionKey: activeSessionKey.value,
+            messages: messages.value,
+            inputText: inputText.value,
+            sessionStatus: sessionStatus.value,
+            isNewSessionDraft: isNewSessionDraft.value,
+        }
+
+        // 点击按钮后立即进入空白的新会话界面。
+        // 如果用户此时直接发送，resolveSessionKeyForSend 会等待同一个创建请求。
+        activeSessionKey.value = null
+        messages.value = []
+        inputText.value = ''
+        sessionStatus.value = 'IDLE'
+        isNewSessionDraft.value = true
+        followBottom.value = true
+
+        let createdSession
+        try {
+            createdSession = await createSession()
+        } catch (error) {
+            // 创建失败时恢复原会话，避免用户当前页面内容丢失。
+            activeSessionKey.value = previousState.activeSessionKey
+            messages.value = previousState.messages
+            inputText.value = previousState.inputText
+            sessionStatus.value = previousState.sessionStatus
+            isNewSessionDraft.value = previousState.isNewSessionDraft
+            throw error
+        }
+
+        if (!createdSession?.session_key) {
+            activeSessionKey.value = previousState.activeSessionKey
+            messages.value = previousState.messages
+            inputText.value = previousState.inputText
+            sessionStatus.value = previousState.sessionStatus
+            isNewSessionDraft.value = previousState.isNewSessionDraft
+            throw new Error('创建会话成功，但接口没有返回 session_key。')
+        }
+
+        const sessionItem = normalizeCreatedSession(createdSession)
+        const existingIndex = sessions.value.findIndex(
+            (item) => item.session_key === sessionItem.session_key,
+        )
+
+        if (existingIndex >= 0) {
+            sessions.value.splice(existingIndex, 1, sessionItem)
+        } else {
+            // 新建会话归入“今天”，并显示在列表最上方。
+            sessions.value.unshift(sessionItem)
+        }
+
+        activeSessionKey.value = sessionItem.session_key
+        messages.value = []
+        inputText.value = ''
+        sessionStatus.value = sessionItem.status
+        isNewSessionDraft.value = true
+        followBottom.value = true
+
+        return sessionItem.session_key
+    })()
+
+    try {
+        return await createSessionPromise
+    } finally {
+        creatingSession.value = false
+        createSessionPromise = null
+    }
+}
+
+async function resolveSessionKeyForSend() {
+    if (activeSessionKey.value) {
+        // 已经通过“新建对话”按钮创建，或正在使用历史会话。
+        isNewSessionDraft.value = false
+        return activeSessionKey.value
+    }
+
+    // 兼容会话列表为空、用户直接输入并发送的情况。
+    const newSessionKey = await createAndActivateSession()
+    isNewSessionDraft.value = false
+    return newSessionKey
+}
+
+async function sendMessage() {
+    const content = inputText.value.trim()
+    if (!content || sending.value) {
+        return
+    }
+
+    const selectedModelId = Number(
+        sessionStorage.getItem(STORAGE_KEYS.selectedModelId),
+    )
+
+    if (!Number.isInteger(selectedModelId) || selectedModelId <= 0) {
+        message.warning('请先选择推理模型。')
+        openLogin(false)
+        return
+    }
+
+    try {
+        // WebSocket 可能被服务端因空闲超时等原因关闭。
+        // 用户再次操作时先使用 sessionStorage 中的 Token 自动恢复连接，
+        // 不要求重新输入用户名和密码。
+        await ensureSocketConnected()
+
+        const sessionKey = await resolveSessionKeyForSend()
+        const clientMessageId = generateClientMessageId()
+
+        const optimisticUserMessage = {
+            message_id: clientMessageId,
+            correlation_id: clientMessageId,
+            local_key: `user-${clientMessageId}`,
+            role: 'user',
+            content,
+            created_at: new Date().toISOString(),
+            streaming: false,
+        }
+
+        // 先本地乐观渲染，用户无需等待服务端历史接口。
+        messages.value.push(optimisticUserMessage)
+        inputText.value = ''
+        sending.value = true
+        followBottom.value = true
+        scrollToBottom(true)
+
+        const payload = {
+            type: 'message.send',
+            session_key: sessionKey,
+            content,
+            message_id: clientMessageId,
+            model_id: selectedModelId,
+        }
+
+        pilotSocket.send(payload)
+    } catch (error) {
+        sending.value = false
+
+        if (isUnauthorizedError(error)) {
+            sessionStorage.removeItem(STORAGE_KEYS.accessToken)
+            openLogin(true)
+            return
+        }
+
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '消息发送失败。',
+        )
+    }
+}
+
+function handleInputKeydown(event) {
+    if (event.key !== 'Enter') {
+        return
+    }
+
+    // Enter 发送，Shift+Enter 换行。
+    if (!event.shiftKey) {
+        event.preventDefault()
+        void sendMessage()
+    }
+}
+
+async function handleNewConversation() {
+    if (creatingSession.value) {
+        return
+    }
+
+    try {
+        // POST /dp/sessions 本身走 HTTP，但新会话随后要通过 WebSocket 发消息。
+        // 因此在创建前先自动恢复已断开的 WebSocket。
+        await ensureSocketConnected()
+        await createAndActivateSession()
+    } catch (error) {
+        if (isUnauthorizedError(error)) {
+            sessionStorage.removeItem(STORAGE_KEYS.accessToken)
+            openLogin(true)
+            return
+        }
+
+        // Token 仍存在但重连失败时，打开设置弹窗供用户检查服务地址。
+        if (!pilotSocket.isOpen) {
+            openLogin(false)
+        }
+
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '新建会话失败。',
+        )
+    }
+}
+
+async function handleLoginConnected() {
+    // required=true 表示首次未登录或 Token 已失效后的重新登录。
+    // 这种情况登录成功后默认进入一个新会话。
+    const shouldStartNewConversation = loginRequired.value
+    loginRequired.value = false
+
+    try {
+        await ensureSocketConnected()
+        await loadSessionsAndOpenDefaultConversation(
+            shouldStartNewConversation,
+        )
+    } catch (error) {
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '连接恢复失败。',
+        )
+    }
+}
+
+async function bootstrap() {
+    const storedBaseUrl = restoreApiBaseUrl()
+
+    if (!storedBaseUrl) {
+        setApiBaseUrl(
+            buildApiBaseUrl(
+                DEFAULT_SERVICE_IP,
+                DEFAULT_SERVICE_PORT,
+            ),
+        )
+    }
+
+    const token = sessionStorage.getItem(STORAGE_KEYS.accessToken)
+    if (token) {
+        try {
+            await ensureSocketConnected()
+        } catch {
+            // HTTP Token 可能仍有效，继续请求会话列表；发送时再提示连接状态。
+        }
+    }
+
+    // 进入 AI 对话页时默认创建并打开一个新会话，而不是打开历史第一条。
+    await loadSessionsAndOpenDefaultConversation(true)
+}
+
+onMounted(() => {
+    unsubscribeSocketMessage =
+        pilotSocket.subscribeMessage(handleSocketMessage)
+    unsubscribeSocketState = pilotSocket.subscribeState((state) => {
+        socketState.value = state
+
+        if (state === 'DISCONNECTED') {
+            // 防止连接断开后输入框一直保持“发送中”禁用状态。
+            sending.value = false
+        }
+    })
+
+    void bootstrap()
+})
+
+onBeforeUnmount(() => {
+    unsubscribeSocketMessage?.()
+    unsubscribeSocketState?.()
+
+    if (scrollFrame) {
+        cancelAnimationFrame(scrollFrame)
+    }
+
+    pilotSocket.close()
+})
+</script>
+
+
+
+<style scoped>
+.pilot-shell {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-height: 620px;
+    overflow: hidden;
+    background: #f7f9fb;
+    border: 1px solid #b9cfdf;
+}
+
+.session-sidebar {
+    display: flex;
+    flex: 0 0 244px;
+    width: 244px;
+    flex-direction: column;
+    min-width: 0;
+    padding: 15px 12px 10px;
+    overflow: hidden;
+    background: #e7edf2;
+    border-right: 1px solid #b9cfdf;
+    transition:
+        flex-basis 0.2s ease,
+        width 0.2s ease,
+        padding 0.2s ease;
+}
+
+.session-sidebar.collapsed {
+    flex-basis: 64px;
+    width: 64px;
+    padding: 15px 10px 10px;
+}
+
+.brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 28px;
+}
+
+.session-sidebar.collapsed .brand-row {
+    justify-content: center;
+}
+
+.sidebar-toggle-button {
+    flex: 0 0 auto;
+}
+
+.brand {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    font-size: 17px;
+}
+
+.online-dot {
+    width: 11px;
+    height: 11px;
+    background: #a8b1ba;
+    border-radius: 50%;
+}
+
+.online-dot.online {
+    background: #0cbd72;
+    box-shadow: 0 0 0 4px rgba(12, 189, 114, 0.12);
+}
+
+.icon-button {
+    display: grid;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    color: #17212b;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    place-items: center;
+}
+
+.icon-button:hover {
+    background: rgba(255, 255, 255, 0.74);
+}
+
+.icon-button.small {
+    width: 28px;
+    height: 28px;
+    color: #4a83a9;
+    border: 1px solid #7ca7c3;
+    border-radius: 2px;
+}
+
+.new-chat-button {
+    height: 40px;
+    margin: 12px 0 8px;
+    font-weight: 600;
+    background: #fff;
+    border-color: #b7cedd;
+    border-radius: 8px;
+    box-shadow: 0 1px 2px rgba(74, 100, 125, 0.08);
+}
+
+.session-sidebar.collapsed .new-chat-button {
+    padding-inline: 0;
+}
+
+.session-scroll {
+    flex: 1;
+    min-height: 0;
+    padding-right: 3px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.session-group h3 {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 8px 0 7px;
+    padding: 7px 3px 5px;
+    font-size: 15px;
+    background: #e7edf2;
+}
+
+.recent-group {
+    margin-top: 28px;
+}
+
+.session-item {
+    display: flex;
+    width: 100%;
+    min-height: 38px;
+    padding: 0 10px;
+    margin-bottom: 3px;
+    color: #17212b;
+    text-align: left;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    outline: none;
+    align-items: center;
+}
+
+.session-item:hover {
+    background: rgba(255, 255, 255, 0.58);
+}
+
+.session-item.active {
+    background: #d3d8dd;
+}
+
+.session-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.session-meta {
+    display: none;
+    margin-left: 6px;
+    color: #8c98a3;
+    font-size: 11px;
+}
+
+.session-item:hover .session-meta,
+.session-item.active .session-meta {
+    display: inline;
+}
+
+.empty-group {
+    padding: 10px;
+    color: #98a4ae;
+    font-size: 13px;
+}
+
+.sidebar-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 42px;
+    padding: 6px 0 0 8px;
+}
+
+.session-sidebar.collapsed .sidebar-footer {
+    justify-content: center;
+    padding-left: 0;
+}
+
+.connection-label {
+    color: #7c8894;
+    font-size: 12px;
+}
+
+.settings-button {
+    font-size: 21px;
+}
+
+.chat-panel {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    background: #f7f9fb;
+}
+
+.chat-header {
+    display: flex;
+    flex: 0 0 62px;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 0 24px;
+    background: rgba(247, 249, 251, 0.96);
+    border-bottom: 1px solid #e5ebf0;
+}
+
+.chat-title {
+    max-width: 620px;
+    overflow: hidden;
+    font-weight: 600;
+    font-size: 15px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chat-subtitle {
+    margin-top: 3px;
+    color: #8c98a3;
+    font-size: 12px;
+}
+
+.message-list {
+    flex: 1;
+    min-height: 0;
+    padding: 24px 26px 18px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.message-row {
+    display: flex;
+    width: 100%;
+    margin-bottom: 22px;
+    align-items: flex-start;
+}
+
+.message-row.user {
+    justify-content: flex-end;
+}
+
+.message-avatar {
+    flex: 0 0 auto;
+    margin-top: 4px;
+}
+
+.agent-avatar {
+    margin-right: 12px;
+    color: #295d82;
+    background: #d6eafa;
+}
+
+.user-avatar {
+    margin-left: 12px;
+    color: #3f6f99;
+    background: #deebf8;
+}
+
+.message-bubble {
+    max-width: min(72%, 820px);
+    padding: 14px 17px;
+    color: #14202b;
+    line-height: 1.72;
+    background: #fff;
+    border: 1px solid #e2e9ef;
+    border-radius: 16px;
+    box-shadow: 0 3px 12px rgba(51, 78, 104, 0.05);
+}
+
+.message-row.agent .message-bubble {
+    border-top-left-radius: 5px;
+}
+
+.message-row.user .message-bubble {
+    background: #a9c9f1;
+    border-color: #a9c9f1;
+    border-top-right-radius: 5px;
+}
+
+.message-bubble.failed {
+    border-color: #ff7875;
+}
+
+.message-content {
+    word-break: break-word;
+    white-space: pre-wrap;
+}
+
+.stream-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 17px;
+    margin-left: 3px;
+    vertical-align: -3px;
+    background: currentColor;
+    border-radius: 2px;
+    animation: blink 0.9s steps(1) infinite;
+}
+
+.tool-call-tip {
+    display: inline-block;
+    padding: 2px 8px;
+    margin-top: 9px;
+    color: #687b8e;
+    font-size: 12px;
+    background: #eef3f7;
+    border-radius: 999px;
+}
+
+.welcome-state {
+    display: flex;
+    min-height: 360px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: #6f7f8d;
+    text-align: center;
+}
+
+.welcome-state h2 {
+    margin: 16px 0 8px;
+    color: #33485b;
+    font-size: 21px;
+}
+
+.welcome-state p {
+    max-width: 460px;
+    line-height: 1.7;
+}
+
+.welcome-icon {
+    display: grid;
+    width: 64px;
+    height: 64px;
+    color: #4b83ad;
+    font-size: 32px;
+    background: #dcecf9;
+    border-radius: 50%;
+    place-items: center;
+}
+
+.composer-wrapper {
+    flex: 0 0 132px;
+    padding: 12px 20px 18px;
+    background: #f7f9fb;
+}
+
+.composer {
+    height: 102px;
+    overflow: hidden;
+    background: #fff;
+    border: 2px solid #bed5e5;
+    border-radius: 11px;
+    box-shadow: 0 4px 16px rgba(47, 78, 104, 0.05);
+}
+
+.composer:focus-within {
+    border-color: #7faee2;
+    box-shadow: 0 0 0 3px rgba(68, 139, 217, 0.11);
+}
+
+.composer-input {
+    display: block;
+    width: 100%;
+    height: 62px;
+    padding: 12px 14px 5px;
+    color: #263442;
+    line-height: 1.55;
+    resize: none;
+    background: transparent;
+    border: 0;
+    outline: none;
+}
+
+.composer-input::placeholder {
+    color: #b1bac3;
+}
+
+.composer-actions {
+    display: flex;
+    height: 38px;
+    align-items: center;
+    padding: 0 9px;
+}
+
+.composer-icon-button,
+.send-button {
+    display: grid;
+    width: 31px;
+    height: 31px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    place-items: center;
+}
+
+.composer-icon-button {
+    color: #7c8791;
+    font-size: 19px;
+    background: transparent;
+}
+
+.input-hint {
+    flex: 1;
+    margin-left: 8px;
+    color: #a4adb6;
+    font-size: 11px;
+}
+
+.send-button {
+    color: #fff;
+    cursor: pointer;
+    background: #4f8fd8;
+    transition: background-color 0.2s ease;
+}
+
+.send-button:hover:not(:disabled) {
+    background: #3f7fc7;
+}
+
+.send-button:disabled {
+    color: #aeb7c0;
+    cursor: not-allowed;
+    background: #eef2f6;
+    font-size: 25px;
+}
+
+@keyframes blink {
+
+    0%,
+    45% {
+        opacity: 1;
+    }
+
+    46%,
+    100% {
+        opacity: 0;
+    }
+}
+
+@media (max-width: 1000px) {
+    .session-sidebar:not(.collapsed) {
+        flex-basis: 214px;
+        width: 214px;
+    }
+
+    .session-sidebar.collapsed {
+        flex-basis: 64px;
+        width: 64px;
+    }
+
+    .message-bubble {
+        max-width: 82%;
+    }
+
+    .input-hint {
+        display: none;
+    }
+}
+</style>
