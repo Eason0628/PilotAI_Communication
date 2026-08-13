@@ -144,7 +144,14 @@
 
                         <div class="message-bubble" :class="{ failed: item.failed }">
                             <div class="message-content">
-                                {{ item.content }}
+                                <div v-if="item.role === 'agent'" class="markdown-body"
+                                    v-html="renderMarkdown(item.content)">
+                                </div>
+
+                                <div v-else class="plain-message-content">
+                                    {{ item.content }}
+                                </div>
+
                                 <span v-if="item.streaming" class="stream-cursor" />
                             </div>
 
@@ -204,6 +211,7 @@ import {
     ref,
 } from 'vue'
 import { message } from 'ant-design-vue'
+import MarkdownIt from 'markdown-it'
 import {
     AudioOutlined,
     PlusOutlined,
@@ -234,6 +242,21 @@ import {
 } from '../../constants/storage'
 import { pilotSocket } from '../../service/pilotSocket.js'
 
+
+const markdown = new MarkdownIt({
+    html: false,
+    linkify: true,
+    typographer: false,
+    breaks: true,
+})
+
+function renderMarkdown(content) {
+    if (!content) {
+        return ''
+    }
+
+    return markdown.render(String(content))
+}
 
 const sessions = ref([])
 const activeSessionKey = ref(null)
@@ -872,8 +895,6 @@ onBeforeUnmount(() => {
 })
 </script>
 
-
-
 <style scoped>
 .pilot-shell {
     display: flex;
@@ -1170,7 +1191,157 @@ onBeforeUnmount(() => {
 
 .message-content {
     word-break: break-word;
+}
+
+.plain-message-content {
     white-space: pre-wrap;
+}
+
+.markdown-body {
+    width: 100%;
+    color: #14202b;
+    line-height: 1.72;
+    white-space: normal;
+}
+
+
+/* =========================
+   AI Markdown
+========================= */
+
+.markdown-body :deep(> :first-child) {
+    margin-top: 0;
+}
+
+.markdown-body :deep(> :last-child) {
+    margin-bottom: 0;
+}
+
+.markdown-body :deep(p) {
+    margin: 0 0 12px;
+}
+
+.markdown-body :deep(h1),
+.markdown-body :deep(h2),
+.markdown-body :deep(h3),
+.markdown-body :deep(h4),
+.markdown-body :deep(h5),
+.markdown-body :deep(h6) {
+    margin: 18px 0 10px;
+    color: #1f2937;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+.markdown-body :deep(h1) {
+    font-size: 24px;
+}
+
+.markdown-body :deep(h2) {
+    font-size: 21px;
+}
+
+.markdown-body :deep(h3) {
+    font-size: 18px;
+}
+
+.markdown-body :deep(h4) {
+    font-size: 16px;
+}
+
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) {
+    padding-left: 24px;
+    margin: 8px 0 12px;
+}
+
+.markdown-body :deep(li) {
+    margin: 4px 0;
+}
+
+.markdown-body :deep(strong) {
+    font-weight: 600;
+}
+
+.markdown-body :deep(blockquote) {
+    padding: 8px 14px;
+    margin: 12px 0;
+    color: #596b7c;
+    background: #f5f8fa;
+    border-left: 4px solid #9bbcd5;
+}
+
+/* Markdown 表格 */
+.markdown-body :deep(table) {
+    width: 100%;
+    margin: 12px 0;
+    border-collapse: collapse;
+    border-spacing: 0;
+    border: 1px solid #d9e2ea;
+}
+
+.markdown-body :deep(th),
+.markdown-body :deep(td) {
+    padding: 9px 12px;
+    text-align: left;
+    vertical-align: top;
+    border: 1px solid #d9e2ea;
+}
+
+.markdown-body :deep(th) {
+    font-weight: 600;
+    background: #f3f6f9;
+}
+
+.markdown-body :deep(tr:nth-child(even) td) {
+    background: #fafcfd;
+}
+
+/* 行内代码 */
+.markdown-body :deep(code) {
+    padding: 2px 5px;
+    color: #d14;
+    font-family: Consolas, Monaco, "Courier New", monospace;
+    font-size: 13px;
+    background: #f2f4f6;
+    border-radius: 4px;
+}
+
+/* 代码块 */
+.markdown-body :deep(pre) {
+    padding: 14px;
+    margin: 12px 0;
+    overflow-x: auto;
+    background: #f3f5f7;
+    border: 1px solid #e1e5e9;
+    border-radius: 8px;
+}
+
+.markdown-body :deep(pre code) {
+    padding: 0;
+    color: #263442;
+    background: transparent;
+}
+
+.markdown-body :deep(a) {
+    color: #1677ff;
+    text-decoration: none;
+}
+
+.markdown-body :deep(a:hover) {
+    text-decoration: underline;
+}
+
+.markdown-body :deep(hr) {
+    margin: 16px 0;
+    border: 0;
+    border-top: 1px solid #dfe5eb;
+}
+
+/* Agent 返回宽表格时允许横向滚动 */
+.message-row.agent .message-bubble {
+    max-width: min(85%, 1000px);
+    overflow-x: auto;
 }
 
 .stream-cursor {
