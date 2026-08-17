@@ -900,7 +900,7 @@ onBeforeUnmount(() => {
     display: flex;
     width: 100%;
     height: 100%;
-    min-height: 620px;
+    min-height: 880px;
     overflow: hidden;
     background: #f7f9fb;
     border: 1px solid #b9cfdf;
@@ -1498,8 +1498,8 @@ onBeforeUnmount(() => {
 
 @media (max-width: 1000px) {
     .session-sidebar:not(.collapsed) {
-        flex-basis: 214px;
-        width: 214px;
+        flex-basis: 200px;
+        width: 200px;
     }
 
     .session-sidebar.collapsed {
