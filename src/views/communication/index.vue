@@ -155,9 +155,6 @@
                                 <span v-if="item.streaming" class="stream-cursor" />
                             </div>
 
-                            <div v-if="item.has_tool_calls" class="tool-call-tip">
-                                正在调用工具
-                            </div>
                         </div>
 
                         <a-avatar v-if="item.role === 'user'" class="message-avatar user-avatar">
@@ -172,7 +169,7 @@
             <footer class="composer-wrapper">
                 <div class="composer">
                     <textarea v-model="inputText" class="composer-input" placeholder="我是英特仿真助手，请输入 CAE 仿真需求"
-                        :disabled="sending" @keydown="handleInputKeydown" />
+                        @keydown="handleInputKeydown" />
 
                     <div class="composer-actions">
                         <a-tooltip title="语音功能待接入">
@@ -1355,15 +1352,6 @@ onBeforeUnmount(() => {
     animation: blink 0.9s steps(1) infinite;
 }
 
-.tool-call-tip {
-    display: inline-block;
-    padding: 2px 8px;
-    margin-top: 9px;
-    color: #687b8e;
-    font-size: 12px;
-    background: #eef3f7;
-    border-radius: 999px;
-}
 
 .welcome-state {
     display: flex;

@@ -125,8 +125,8 @@ const formState = reactive({
   servicePort:
     sessionStorage.getItem(STORAGE_KEYS.servicePort) ??
     DEFAULT_SERVICE_PORT,
-  username: '',
-  password: '',
+  username: 'yuanhao',
+  password: '123456',
   modelId: undefined,
 })
 
@@ -198,6 +198,39 @@ function normalizeModelId(value) {
   return Number.isInteger(modelId) && modelId > 0
     ? modelId
     : null
+}
+
+/**
+ * 将当前登录账号信息提交给 C++。
+ * CallBridge 不是浏览器原生对象，需要由 C++ 宿主程序注入到 window。
+ */
+function submitToCpp() {
+  const pageData = {
+    username: formState.username.trim(),
+    password: formState.password,
+    ip: formState.serviceIp,
+    port: formState.servicePort,
+  }
+
+  const bridge = window.CallBridge
+
+  if (!bridge || typeof bridge.invoke !== 'function') {
+    console.warn(
+      '[PilotAI] window.CallBridge.invoke 不存在，当前环境可能未注入 C++ Bridge。',
+    )
+    return false
+  }
+
+  try {
+    bridge.invoke(
+      'submitForm',
+      JSON.stringify(pageData),
+    )
+    return true
+  } catch (error) {
+    console.error('[PilotAI] 调用 C++ Bridge 失败：', error)
+    return false
+  }
 }
 
 async function loadModelsFromCurrentToken() {
@@ -288,6 +321,7 @@ async function handleConnect() {
     await loadModelsFromCurrentToken()
 
     connected.value = true
+    submitToCpp()
     message.success('PilotAI 服务连接成功')
   } catch (error) {
     connected.value = false
