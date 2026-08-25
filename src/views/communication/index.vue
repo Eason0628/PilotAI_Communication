@@ -263,7 +263,7 @@ const sessionStatus = ref('IDLE')
 const socketState = ref('DISCONNECTED')
 const sessionListLoading = ref(false)
 const detailLoading = ref(false)
-const sending = ref(false)
+const sendingBySession = ref({})
 const creatingSession = ref(false)
 const loginModalOpen = ref(false)
 const loginRequired = ref(false)
@@ -296,13 +296,35 @@ const currentSession = computed(() =>
     ),
 )
 
+const isCurrentSessionSending = computed(() => {
+    const sessionKey = activeSessionKey.value
+    if (!sessionKey) {
+        return false
+    }
+
+    return Boolean(sendingBySession.value[sessionKey])
+})
+
 const canSend = computed(() => {
     return (
         inputText.value.trim().length > 0 &&
-        !sending.value &&
+        !isCurrentSessionSending.value &&
         !creatingSession.value
     )
 })
+
+function setSessionSending(sessionKey, isSending) {
+    if (!sessionKey) {
+        return
+    }
+
+    if (isSending) {
+        sendingBySession.value[sessionKey] = true
+        return
+    }
+
+    delete sendingBySession.value[sessionKey]
+}
 
 function normalizeHistoryMessages(historyMessages) {
     return historyMessages.map((item, index) => ({
@@ -479,6 +501,7 @@ async function selectSession(sessionKey) {
 
         messages.value = normalizeHistoryMessages(detail.messages ?? [])
         sessionStatus.value = detail.status
+        setSessionSending(sessionKey, detail.status === 'RUNNING')
         followBottom.value = true
         scrollToBottom(true)
     } catch (error) {
@@ -505,6 +528,13 @@ function updateSessionStatus(sessionKey, status) {
     )
     if (target) {
         target.status = status
+    }
+
+    // 每个会话独立维护发送状态，后台会话处理 AI 时不影响当前会话发送。
+    if (status === 'RUNNING') {
+        setSessionSending(sessionKey, true)
+    } else if (status === 'IDLE') {
+        setSessionSending(sessionKey, false)
     }
 
     if (activeSessionKey.value === sessionKey) {
@@ -537,14 +567,17 @@ function ensureStreamingAgentMessage(event) {
 function handleSocketMessage(event) {
     if (event.type === 'session.status.changed') {
         updateSessionStatus(event.session_key, event.status)
-
-        if (
-            event.session_key === activeSessionKey.value &&
-            event.status === 'IDLE'
-        ) {
-            sending.value = false
-        }
         return
+    }
+
+    // final / error 即使来自后台会话，也要先释放该会话自己的发送状态。
+    // 消息内容仍只渲染当前选中的会话，后台会话切回时再查询完整历史。
+    if (event.type === 'agent.message.final' && event.session_key) {
+        setSessionSending(event.session_key, false)
+    }
+
+    if (event.type === 'error' && event.session_key) {
+        setSessionSending(event.session_key, false)
     }
 
     // 当前页面只渲染选中会话。其他会话切回时再查询完整历史。
@@ -579,7 +612,7 @@ function handleSocketMessage(event) {
         // final 是服务端最终权威文本，直接覆盖 delta 累积结果。
         target.content = event.content
         target.streaming = false
-        sending.value = false
+        setSessionSending(event.session_key ?? activeSessionKey.value, false)
         scrollToBottom()
 
         // 不重新查询详情驱动本次消息渲染，只静默刷新左侧列表。
@@ -588,7 +621,7 @@ function handleSocketMessage(event) {
     }
 
     if (event.type === 'error') {
-        sending.value = false
+        setSessionSending(event.session_key ?? activeSessionKey.value, false)
         message.error(
             typeof event.message === 'string'
                 ? event.message
@@ -681,7 +714,7 @@ async function createAndActivateSession() {
 
         activeSessionKey.value = sessionItem.session_key
         messages.value = []
-        inputText.value = ''
+        // 不在创建完成时再次清空输入框：用户可能已经在“新建对话”请求期间开始输入。
         sessionStatus.value = sessionItem.status
         isNewSessionDraft.value = true
         followBottom.value = true
@@ -712,7 +745,7 @@ async function resolveSessionKeyForSend() {
 
 async function sendMessage() {
     const content = inputText.value.trim()
-    if (!content || sending.value) {
+    if (!content || isCurrentSessionSending.value) {
         return
     }
 
@@ -726,6 +759,8 @@ async function sendMessage() {
         return
     }
 
+    let sendingSessionKey = null
+
     try {
         // WebSocket 可能被服务端因空闲超时等原因关闭。
         // 用户再次操作时先使用 sessionStorage 中的 Token 自动恢复连接，
@@ -733,6 +768,7 @@ async function sendMessage() {
         await ensureSocketConnected()
 
         const sessionKey = await resolveSessionKeyForSend()
+        sendingSessionKey = sessionKey
         const clientMessageId = generateClientMessageId()
 
         const optimisticUserMessage = {
@@ -748,7 +784,8 @@ async function sendMessage() {
         // 先本地乐观渲染，用户无需等待服务端历史接口。
         messages.value.push(optimisticUserMessage)
         inputText.value = ''
-        sending.value = true
+        setSessionSending(sessionKey, true)
+        updateSessionStatus(sessionKey, 'RUNNING')
         followBottom.value = true
         scrollToBottom(true)
 
@@ -762,7 +799,7 @@ async function sendMessage() {
 
         pilotSocket.send(payload)
     } catch (error) {
-        sending.value = false
+        setSessionSending(sendingSessionKey, false)
 
         if (isUnauthorizedError(error)) {
             sessionStorage.removeItem(STORAGE_KEYS.accessToken)
@@ -872,8 +909,8 @@ onMounted(() => {
         socketState.value = state
 
         if (state === 'DISCONNECTED') {
-            // 防止连接断开后输入框一直保持“发送中”禁用状态。
-            sending.value = false
+            // 保持与原逻辑一致：连接断开后释放本地发送锁，避免会话永久不可发送。
+            sendingBySession.value = {}
         }
     })
 
@@ -897,7 +934,8 @@ onBeforeUnmount(() => {
     display: flex;
     width: 100%;
     height: 100%;
-    min-height: 880px;
+    min-width: 0;
+    min-height: 400px;
     overflow: hidden;
     background: #f7f9fb;
     border: 1px solid #b9cfdf;
@@ -905,10 +943,11 @@ onBeforeUnmount(() => {
 
 .session-sidebar {
     display: flex;
-    flex: 0 0 244px;
+    flex-shrink: 1;
+    flex: 0 1 244px;
     width: 244px;
+    min-width: 100px;
     flex-direction: column;
-    min-width: 0;
     padding: 15px 12px 10px;
     overflow: hidden;
     background: #e7edf2;
@@ -1094,9 +1133,10 @@ onBeforeUnmount(() => {
 
 .chat-panel {
     display: flex;
-    flex: 1;
+    flex: 1 1 0;
     flex-direction: column;
-    min-width: 0;
+    min-width: 200px;
+    overflow: hidden;
     background: #f7f9fb;
 }
 
@@ -1387,6 +1427,7 @@ onBeforeUnmount(() => {
 
 .composer-wrapper {
     flex: 0 0 132px;
+    min-height: 132px;
     padding: 12px 20px 18px;
     background: #f7f9fb;
 }
@@ -1481,6 +1522,33 @@ onBeforeUnmount(() => {
     46%,
     100% {
         opacity: 0;
+    }
+}
+
+@media (max-height: 400px) {
+    .pilot-shell {
+        overflow-y: auto;
+    }
+}
+
+@media (max-width: 600px) {
+    .session-sidebar:not(.collapsed) {
+        flex-basis: 100px;
+        width: 100px;
+        padding-left: 6px;
+        padding-right: 6px;
+    }
+
+    .chat-header {
+        padding: 0 12px;
+    }
+
+    .message-list {
+        padding: 12px;
+    }
+
+    .composer-wrapper {
+        padding: 8px;
     }
 }
 

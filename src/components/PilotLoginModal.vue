@@ -447,6 +447,7 @@ watch(
 .address-row {
   display: flex;
   gap: 14px;
+  flex-wrap: wrap;
 }
 
 .ip-item {
@@ -455,6 +456,17 @@ watch(
 
 .port-item {
   width: 150px;
+  min-width: 120px;
+}
+
+@media (max-width: 420px) {
+  .address-row {
+    flex-direction: column;
+  }
+
+  .port-item {
+    width: 100%;
+  }
 }
 
 .model-option {
@@ -492,5 +504,23 @@ watch(
   justify-content: flex-end;
   gap: 10px;
   margin-top: 22px;
+}
+:deep(.ant-modal) {
+  width: min(520px, calc(100vw - 32px)) !important;
+  max-width: calc(100vw - 32px);
+}
+
+:deep(.ant-modal-content) {
+  min-width: 0;
+}
+
+@media (max-width: 360px) {
+  :deep(.ant-modal) {
+    margin: 8px;
+  }
+
+  .modal-actions {
+    flex-wrap: wrap;
+  }
 }
 </style>
