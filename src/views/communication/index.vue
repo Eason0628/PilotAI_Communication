@@ -1,33 +1,30 @@
 <template>
     <div class="pilot-shell">
-        <aside class="session-sidebar" :class="{ collapsed: sidebarCollapsed }">
+        <aside v-if="!sidebarCollapsed" class="session-sidebar">
             <div class="brand-row">
-                <div v-if="!sidebarCollapsed" class="brand">
+                <div class="brand">
                     <strong>PilotAI</strong>
                     <span class="online-dot" :class="{ online: socketState === 'CONNECTED' }" />
                 </div>
 
-                <a-tooltip :title="sidebarCollapsed ? '展开' : '收起'">
-                    <button class="icon-button small sidebar-toggle-button"
-                        :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'" @click="toggleSidebar">
-                        <ArrowRightOutlined v-if="sidebarCollapsed" />
-                        <ArrowLeftOutlined v-else />
+                <a-tooltip title="收起历史会话">
+                    <button class="icon-button small sidebar-toggle-button" aria-label="收起历史会话"
+                        @click="toggleSidebar">
+                        <ArrowLeftOutlined />
                     </button>
                 </a-tooltip>
             </div>
 
-            <a-tooltip :title="sidebarCollapsed ? '新建对话' : null">
-                <a-button block class="new-chat-button" :loading="creatingSession" :disabled="creatingSession"
-                    @click="handleNewConversation">
-                    <template #icon>
-                        <PlusOutlined />
-                    </template>
-                    <span v-if="!sidebarCollapsed">新建对话</span>
-                </a-button>
-            </a-tooltip>
+            <a-button block class="new-chat-button" :loading="creatingSession" :disabled="creatingSession"
+                @click="handleNewConversation">
+                <template #icon>
+                    <PlusOutlined />
+                </template>
+                <span>新建对话</span>
+            </a-button>
 
             <!-- 今天和最近共用一个滚动区，避免出现两个嵌套滚动条。 -->
-            <div v-show="!sidebarCollapsed" class="session-scroll">
+            <div class="session-scroll">
                 <a-spin :spinning="sessionListLoading">
                     <section class="session-group">
                         <h3>今天</h3>
@@ -51,7 +48,6 @@
 
                     <section class="session-group recent-group">
                         <h3>最近</h3>
-
                         <button v-for="session in recentSessions" :key="session.session_key" class="session-item"
                             :class="{
                                 active:
@@ -73,7 +69,7 @@
             </div>
 
             <div class="sidebar-footer">
-                <span v-if="!sidebarCollapsed" class="connection-label">
+                <span class="connection-label">
                     {{
                         socketState === 'CONNECTED'
                             ? '已连接'
@@ -93,7 +89,14 @@
 
         <main class="chat-panel">
             <header class="chat-header">
-                <div>
+                <a-tooltip v-if="sidebarCollapsed" title="展开历史会话">
+                    <button class="icon-button small chat-header-sidebar-toggle" aria-label="展开历史会话"
+                        @click="toggleSidebar">
+                        <ArrowRightOutlined />
+                    </button>
+                </a-tooltip>
+
+                <div class="chat-header-content">
                     <div class="chat-title">
                         {{
                             isNewSessionDraft
@@ -958,21 +961,11 @@ onBeforeUnmount(() => {
         padding 0.2s ease;
 }
 
-.session-sidebar.collapsed {
-    flex-basis: 64px;
-    width: 64px;
-    padding: 15px 10px 10px;
-}
-
 .brand-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     height: 28px;
-}
-
-.session-sidebar.collapsed .brand-row {
-    justify-content: center;
 }
 
 .sidebar-toggle-button {
@@ -1031,10 +1024,6 @@ onBeforeUnmount(() => {
     border-color: #b7cedd;
     border-radius: 8px;
     box-shadow: 0 1px 2px rgba(74, 100, 125, 0.08);
-}
-
-.session-sidebar.collapsed .new-chat-button {
-    padding-inline: 0;
 }
 
 .session-scroll {
@@ -1117,11 +1106,6 @@ onBeforeUnmount(() => {
     padding: 6px 0 0 8px;
 }
 
-.session-sidebar.collapsed .sidebar-footer {
-    justify-content: center;
-    padding-left: 0;
-}
-
 .connection-label {
     color: #7c8894;
     font-size: 12px;
@@ -1148,6 +1132,15 @@ onBeforeUnmount(() => {
     padding: 0 24px;
     background: rgba(247, 249, 251, 0.96);
     border-bottom: 1px solid #e5ebf0;
+}
+
+.chat-header-sidebar-toggle {
+    flex: 0 0 auto;
+    margin-right: 12px;
+}
+
+.chat-header-content {
+    min-width: 0;
 }
 
 .chat-title {
@@ -1457,6 +1450,7 @@ onBeforeUnmount(() => {
     background: transparent;
     border: 0;
     outline: none;
+    font-size: 13px;
 }
 
 .composer-input::placeholder {
@@ -1532,9 +1526,9 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 600px) {
-    .session-sidebar:not(.collapsed) {
-        flex-basis: 100px;
-        width: 100px;
+    .session-sidebar {
+        flex-basis: 120px;
+        width: 120px;
         padding-left: 6px;
         padding-right: 6px;
     }
@@ -1552,16 +1546,12 @@ onBeforeUnmount(() => {
     }
 }
 
-@media (max-width: 1000px) {
-    .session-sidebar:not(.collapsed) {
+@media (min-width: 601px) and (max-width: 1000px) {
+    .session-sidebar {
         flex-basis: 200px;
         width: 200px;
     }
 
-    .session-sidebar.collapsed {
-        flex-basis: 64px;
-        width: 64px;
-    }
 
     .message-bubble {
         max-width: 82%;
