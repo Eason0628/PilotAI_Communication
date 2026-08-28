@@ -8,8 +8,7 @@
                 </div>
 
                 <a-tooltip title="收起历史会话">
-                    <button class="icon-button small sidebar-toggle-button" aria-label="收起历史会话"
-                        @click="toggleSidebar">
+                    <button class="icon-button small sidebar-toggle-button" aria-label="收起历史会话" @click="toggleSidebar">
                         <ArrowLeftOutlined />
                     </button>
                 </a-tooltip>
@@ -48,6 +47,7 @@
 
                     <section class="session-group recent-group">
                         <h3>最近</h3>
+
                         <button v-for="session in recentSessions" :key="session.session_key" class="session-item"
                             :class="{
                                 active:
@@ -170,8 +170,101 @@
             </div>
 
             <footer class="composer-wrapper">
+                <!--
+                    输入 / 时显示的 Skills / Tools 选择面板。
+                    面板采用覆盖式布局，不改变聊天区域和输入栏本身的高度。
+                -->
+                <div v-if="capabilityPanelOpen" class="capability-picker">
+                    <div class="capability-picker-header">
+                        <span>Skills &amp; Tools</span>
+                        <small>输入 / 选择能力</small>
+                    </div>
+
+                    <div class="capability-picker-body">
+                        <div v-if="capabilitiesLoading" class="capability-state">
+                            正在加载可用能力...
+                        </div>
+
+                        <div v-else-if="capabilitiesError" class="capability-state error">
+                            <span>{{ capabilitiesError }}</span>
+                            <button type="button" class="capability-retry" @mousedown.prevent
+                                @click="loadCapabilities(true)">
+                                重新加载
+                            </button>
+                        </div>
+
+                        <template v-else>
+                            <section v-if="filteredSkills.length" class="capability-group">
+                                <div class="capability-group-title">Skills</div>
+
+                                <button v-for="item in filteredSkills" :key="`skill-${item.name}`" type="button"
+                                    class="capability-option" :class="{
+                                        active: isCapabilityActive('skills', item.name),
+                                        selected: isCapabilitySelected('skills', item.name),
+                                    }" @mouseenter="setActiveCapability('skills', item.name)" @mousedown.prevent
+                                    @click="selectCapability('skills', item)">
+                                    <span class="capability-option-icon skill">
+                                        <ThunderboltOutlined />
+                                    </span>
+                                    <span class="capability-option-name">
+                                        {{ item.display_name }}
+                                    </span>
+                                    <span v-if="isCapabilitySelected('skills', item.name)"
+                                        class="capability-selected-mark">
+                                        已选择
+                                    </span>
+                                </button>
+                            </section>
+
+                            <section v-if="filteredTools.length" class="capability-group">
+                                <div class="capability-group-title">Tools</div>
+
+                                <button v-for="item in filteredTools" :key="`tool-${item.name}`" type="button"
+                                    class="capability-option" :class="{
+                                        active: isCapabilityActive('tools', item.name),
+                                        selected: isCapabilitySelected('tools', item.name),
+                                    }" @mouseenter="setActiveCapability('tools', item.name)" @mousedown.prevent
+                                    @click="selectCapability('tools', item)">
+                                    <span class="capability-option-icon tool">
+                                        <ToolOutlined />
+                                    </span>
+                                    <span class="capability-option-name">
+                                        {{ item.display_name }}
+                                    </span>
+                                    <span v-if="isCapabilitySelected('tools', item.name)"
+                                        class="capability-selected-mark">
+                                        已选择
+                                    </span>
+                                </button>
+                            </section>
+
+                            <div v-if="!filteredSkills.length && !filteredTools.length" class="capability-state">
+                                没有匹配的 Skills 或 Tools
+                            </div>
+                        </template>
+                    </div>
+                </div>
+
                 <div class="composer">
-                    <textarea v-model="inputText" class="composer-input" placeholder="我是英特仿真助手，请输入 CAE 仿真需求"
+                    <!-- 已选择的能力以标签形式显示在输入框内部，可逐个删除。 -->
+                    <div v-if="selectedCapabilities.length" class="selected-capabilities">
+                        <span v-for="item in selectedCapabilities" :key="`${item.type}-${item.name}`"
+                            class="selected-capability-tag">
+                            <ThunderboltOutlined v-if="item.type === 'skills'" />
+                            <ToolOutlined v-else />
+                            <span class="selected-capability-name">
+                                {{ item.display_name }}
+                            </span>
+                            <button type="button" class="selected-capability-remove" aria-label="删除已选择能力"
+                                @mousedown.prevent @click="removeCapability(item)">
+                                <CloseOutlined />
+                            </button>
+                        </span>
+                    </div>
+
+                    <textarea ref="composerInputRef" v-model="inputText" class="composer-input"
+                        :class="{ 'has-capabilities': selectedCapabilities.length > 0 }"
+                        placeholder="我是英特仿真助手，请输入 CAE 仿真需求" @input="handleComposerInput" @blur="handleComposerBlur"
                         @keydown="handleInputKeydown" />
 
                     <div class="composer-actions">
@@ -221,6 +314,9 @@ import {
     UserOutlined,
     ArrowLeftOutlined,
     ArrowRightOutlined,
+    CloseOutlined,
+    ThunderboltOutlined,
+    ToolOutlined,
 } from '@ant-design/icons-vue'
 import PilotLoginModal from '../../components/PilotLoginModal.vue'
 import {
@@ -228,10 +324,11 @@ import {
     getSessionDetail,
     getSessions,
 } from '../../api/pilotai'
-import {
+import apiClient, {
     isUnauthorizedError,
     restoreApiBaseUrl,
     setApiBaseUrl,
+    unwrap,
 } from '../../api/http'
 import {
     DEFAULT_SERVICE_IP,
@@ -275,6 +372,26 @@ const messageListRef = ref(null)
 const followBottom = ref(true)
 const sidebarCollapsed = ref(false)
 
+/**
+ * Skills / Tools 能力选择：
+ * - 第一次输入 / 时懒加载 /dp/capabilities；
+ * - 当前页面生命周期内缓存能力列表；
+ * - 每次 / 只选择一个能力，但可多次 / 累加多个能力；
+ * - 发送消息后清空本次选择。
+ */
+const capabilityPanelOpen = ref(false)
+const capabilitiesLoading = ref(false)
+const capabilitiesLoaded = ref(false)
+const capabilitiesError = ref('')
+const capabilitySkills = ref([])
+const capabilityTools = ref([])
+const capabilitySearchText = ref('')
+const activeCapabilityIndex = ref(0)
+const selectedCapabilities = ref([])
+const composerInputRef = ref(null)
+const capabilityTriggerStart = ref(-1)
+const capabilityTriggerEnd = ref(-1)
+
 let detailRequestSequence = 0
 let unsubscribeSocketMessage
 let unsubscribeSocketState
@@ -307,6 +424,37 @@ const isCurrentSessionSending = computed(() => {
 
     return Boolean(sendingBySession.value[sessionKey])
 })
+
+function capabilityMatches(item) {
+    const query = capabilitySearchText.value.trim().toLowerCase()
+    if (!query) {
+        return true
+    }
+
+    return (
+        String(item.display_name ?? '').toLowerCase().includes(query) ||
+        String(item.name ?? '').toLowerCase().includes(query)
+    )
+}
+
+const filteredSkills = computed(() =>
+    capabilitySkills.value.filter(capabilityMatches),
+)
+
+const filteredTools = computed(() =>
+    capabilityTools.value.filter(capabilityMatches),
+)
+
+const flatCapabilityItems = computed(() => [
+    ...filteredSkills.value.map((item) => ({
+        type: 'skills',
+        ...item,
+    })),
+    ...filteredTools.value.map((item) => ({
+        type: 'tools',
+        ...item,
+    })),
+])
 
 const canSend = computed(() => {
     return (
@@ -393,6 +541,240 @@ function openLogin(required = false) {
 
 function toggleSidebar() {
     sidebarCollapsed.value = !sidebarCollapsed.value
+}
+
+function normalizeCapabilityItems(items) {
+    if (!Array.isArray(items)) {
+        return []
+    }
+
+    return items
+        .filter((item) => item && item.name && item.display_name)
+        .map((item) => ({
+            name: String(item.name),
+            display_name: String(item.display_name),
+        }))
+}
+
+/**
+ * 第一次输入 / 时才获取能力列表，之后复用当前页面内存缓存。
+ * force=true 用于接口失败后的“重新加载”。
+ */
+async function loadCapabilities(force = false) {
+    if (capabilitiesLoading.value) {
+        return
+    }
+
+    if (capabilitiesLoaded.value && !force) {
+        return
+    }
+
+    capabilitiesLoading.value = true
+    capabilitiesError.value = ''
+
+    try {
+        const response = await apiClient.get('/dp/capabilities')
+
+        // 兼容项目现有 { success, data } 标准响应，以及后端直接返回
+        // { skills: [], tools: [] } 两种形式。
+        const responseBody = response.data
+        const data = Object.prototype.hasOwnProperty.call(
+            responseBody ?? {},
+            'success',
+        )
+            ? unwrap(response)
+            : responseBody
+
+        capabilitySkills.value = normalizeCapabilityItems(data?.skills)
+        capabilityTools.value = normalizeCapabilityItems(data?.tools)
+        capabilitiesLoaded.value = true
+
+        if (activeCapabilityIndex.value >= flatCapabilityItems.value.length) {
+            activeCapabilityIndex.value = 0
+        }
+    } catch (error) {
+        capabilitiesLoaded.value = false
+        capabilitiesError.value =
+            error instanceof Error
+                ? error.message
+                : 'Skills / Tools 列表加载失败。'
+
+        if (isUnauthorizedError(error)) {
+            sessionStorage.removeItem(STORAGE_KEYS.accessToken)
+            closeCapabilityPanel()
+            openLogin(true)
+        }
+    } finally {
+        capabilitiesLoading.value = false
+    }
+}
+
+function resetCapabilitiesCache() {
+    capabilitySkills.value = []
+    capabilityTools.value = []
+    capabilitiesLoaded.value = false
+    capabilitiesLoading.value = false
+    capabilitiesError.value = ''
+}
+
+function closeCapabilityPanel() {
+    capabilityPanelOpen.value = false
+    capabilitySearchText.value = ''
+    capabilityTriggerStart.value = -1
+    capabilityTriggerEnd.value = -1
+    activeCapabilityIndex.value = 0
+}
+
+function clearCapabilitySelection() {
+    selectedCapabilities.value = []
+    closeCapabilityPanel()
+}
+
+/**
+ * 识别当前光标之前最后一个 /。
+ * / 后只要还没有输入空白字符，就保持选择面板并用 / 后文本过滤列表。
+ */
+function handleComposerInput(event) {
+    const textarea = event.target
+    const value = String(textarea.value ?? '')
+    const caret =
+        typeof textarea.selectionStart === 'number'
+            ? textarea.selectionStart
+            : value.length
+    const beforeCaret = value.slice(0, caret)
+    const slashIndex = beforeCaret.lastIndexOf('/')
+
+    if (slashIndex < 0) {
+        closeCapabilityPanel()
+        return
+    }
+
+    const query = beforeCaret.slice(slashIndex + 1)
+
+    // / 后出现空格或换行，说明已经离开 slash 选择状态。
+    if (/\s/.test(query)) {
+        closeCapabilityPanel()
+        return
+    }
+
+    capabilityTriggerStart.value = slashIndex
+    capabilityTriggerEnd.value = caret
+    capabilitySearchText.value = query
+    capabilityPanelOpen.value = true
+    activeCapabilityIndex.value = 0
+
+    if (!capabilitiesLoaded.value && !capabilitiesLoading.value) {
+        void loadCapabilities()
+    }
+}
+
+function handleComposerBlur() {
+    // 给能力列表 click 留出执行时间；列表使用 mousedown.prevent 时通常不会触发 blur。
+    window.setTimeout(() => {
+        if (document.activeElement !== composerInputRef.value) {
+            closeCapabilityPanel()
+        }
+    }, 80)
+}
+
+function isCapabilitySelected(type, name) {
+    return selectedCapabilities.value.some(
+        (item) => item.type === type && item.name === name,
+    )
+}
+
+function isCapabilityActive(type, name) {
+    const activeItem = flatCapabilityItems.value[activeCapabilityIndex.value]
+    return activeItem?.type === type && activeItem?.name === name
+}
+
+function setActiveCapability(type, name) {
+    const index = flatCapabilityItems.value.findIndex(
+        (item) => item.type === type && item.name === name,
+    )
+
+    if (index >= 0) {
+        activeCapabilityIndex.value = index
+    }
+}
+
+function focusComposerAt(position) {
+    void nextTick(() => {
+        const textarea = composerInputRef.value
+        if (!textarea) {
+            return
+        }
+
+        textarea.focus()
+        const nextPosition = Math.max(
+            0,
+            Math.min(position, inputText.value.length),
+        )
+        textarea.setSelectionRange(nextPosition, nextPosition)
+    })
+}
+
+function selectCapability(type, item) {
+    if (!item?.name) {
+        return
+    }
+
+    if (!isCapabilitySelected(type, item.name)) {
+        selectedCapabilities.value.push({
+            type,
+            name: item.name,
+            display_name: item.display_name,
+        })
+    }
+
+    // 将触发选择器的 / 或 /关键词 从普通文本中移除，
+    // 能力本身通过上方标签展示，不把 display_name 混入真正发送的 content。
+    const start = capabilityTriggerStart.value
+    const end = capabilityTriggerEnd.value
+    let nextCaret = inputText.value.length
+
+    if (start >= 0 && end >= start) {
+        inputText.value =
+            inputText.value.slice(0, start) +
+            inputText.value.slice(end)
+        nextCaret = start
+    }
+
+    closeCapabilityPanel()
+    focusComposerAt(nextCaret)
+}
+
+function removeCapability(item) {
+    selectedCapabilities.value = selectedCapabilities.value.filter(
+        (selected) =>
+            !(
+                selected.type === item.type &&
+                selected.name === item.name
+            ),
+    )
+
+    focusComposerAt(inputText.value.length)
+}
+
+function moveActiveCapability(step) {
+    const length = flatCapabilityItems.value.length
+    if (!length) {
+        return
+    }
+
+    activeCapabilityIndex.value =
+        (activeCapabilityIndex.value + step + length) % length
+}
+
+function buildCapabilitiesSelection() {
+    return {
+        skills: selectedCapabilities.value
+            .filter((item) => item.type === 'skills')
+            .map((item) => item.name),
+        tools: selectedCapabilities.value
+            .filter((item) => item.type === 'tools')
+            .map((item) => item.name),
+    }
 }
 
 async function ensureSocketConnected() {
@@ -488,6 +870,8 @@ async function selectSession(sessionKey) {
     isNewSessionDraft.value = false
     detailLoading.value = true
     messages.value = []
+    inputText.value = ''
+    clearCapabilitySelection()
 
     const requestSequence = ++detailRequestSequence
 
@@ -668,6 +1052,7 @@ async function createAndActivateSession() {
             activeSessionKey: activeSessionKey.value,
             messages: messages.value,
             inputText: inputText.value,
+            selectedCapabilities: [...selectedCapabilities.value],
             sessionStatus: sessionStatus.value,
             isNewSessionDraft: isNewSessionDraft.value,
         }
@@ -677,6 +1062,7 @@ async function createAndActivateSession() {
         activeSessionKey.value = null
         messages.value = []
         inputText.value = ''
+        clearCapabilitySelection()
         sessionStatus.value = 'IDLE'
         isNewSessionDraft.value = true
         followBottom.value = true
@@ -689,6 +1075,7 @@ async function createAndActivateSession() {
             activeSessionKey.value = previousState.activeSessionKey
             messages.value = previousState.messages
             inputText.value = previousState.inputText
+            selectedCapabilities.value = previousState.selectedCapabilities
             sessionStatus.value = previousState.sessionStatus
             isNewSessionDraft.value = previousState.isNewSessionDraft
             throw error
@@ -698,6 +1085,7 @@ async function createAndActivateSession() {
             activeSessionKey.value = previousState.activeSessionKey
             messages.value = previousState.messages
             inputText.value = previousState.inputText
+            selectedCapabilities.value = previousState.selectedCapabilities
             sessionStatus.value = previousState.sessionStatus
             isNewSessionDraft.value = previousState.isNewSessionDraft
             throw new Error('创建会话成功，但接口没有返回 session_key。')
@@ -773,6 +1161,7 @@ async function sendMessage() {
         const sessionKey = await resolveSessionKeyForSend()
         sendingSessionKey = sessionKey
         const clientMessageId = generateClientMessageId()
+        const capabilitiesSelection = buildCapabilitiesSelection()
 
         const optimisticUserMessage = {
             message_id: clientMessageId,
@@ -787,6 +1176,7 @@ async function sendMessage() {
         // 先本地乐观渲染，用户无需等待服务端历史接口。
         messages.value.push(optimisticUserMessage)
         inputText.value = ''
+        clearCapabilitySelection()
         setSessionSending(sessionKey, true)
         updateSessionStatus(sessionKey, 'RUNNING')
         followBottom.value = true
@@ -798,8 +1188,8 @@ async function sendMessage() {
             content,
             message_id: clientMessageId,
             model_id: selectedModelId,
+            capabilities_selection: capabilitiesSelection,
         }
-
         pilotSocket.send(payload)
     } catch (error) {
         setSessionSending(sendingSessionKey, false)
@@ -819,6 +1209,39 @@ async function sendMessage() {
 }
 
 function handleInputKeydown(event) {
+    if (capabilityPanelOpen.value) {
+        if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            moveActiveCapability(1)
+            return
+        }
+
+        if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            moveActiveCapability(-1)
+            return
+        }
+
+        if (event.key === 'Escape') {
+            event.preventDefault()
+            closeCapabilityPanel()
+            return
+        }
+
+        if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault()
+
+            const activeItem =
+                flatCapabilityItems.value[activeCapabilityIndex.value]
+
+            if (activeItem) {
+                selectCapability(activeItem.type, activeItem)
+            }
+
+            return
+        }
+    }
+
     if (event.key !== 'Enter') {
         return
     }
@@ -865,6 +1288,10 @@ async function handleLoginConnected() {
     // 这种情况登录成功后默认进入一个新会话。
     const shouldStartNewConversation = loginRequired.value
     loginRequired.value = false
+
+    // 登录用户或服务地址可能已经改变，下一次输入 / 时重新获取能力列表。
+    resetCapabilitiesCache()
+    clearCapabilitySelection()
 
     try {
         await ensureSocketConnected()
@@ -1419,10 +1846,208 @@ onBeforeUnmount(() => {
 }
 
 .composer-wrapper {
+    position: relative;
     flex: 0 0 132px;
     min-height: 132px;
     padding: 12px 20px 18px;
     background: #f7f9fb;
+}
+
+/* =========================
+   Slash Skills / Tools Picker
+========================= */
+
+.capability-picker {
+    position: absolute;
+    right: 20px;
+    bottom: calc(100% - 4px);
+    left: 20px;
+    z-index: 30;
+    overflow: hidden;
+    background: #fff;
+    border: 1px solid #dbe4ec;
+    border-radius: 12px;
+    box-shadow:
+        0 12px 34px rgba(34, 56, 76, 0.16),
+        0 2px 8px rgba(34, 56, 76, 0.08);
+}
+
+.capability-picker-header {
+    display: flex;
+    min-height: 44px;
+    padding: 0 14px;
+    color: #25384a;
+    background: #f8fafc;
+    border-bottom: 1px solid #edf1f4;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.capability-picker-header>span {
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.capability-picker-header>small {
+    color: #98a4af;
+    font-size: 11px;
+}
+
+.capability-picker-body {
+    max-height: 250px;
+    padding: 7px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.capability-group+.capability-group {
+    margin-top: 8px;
+}
+
+.capability-group-title {
+    padding: 6px 8px 5px;
+    color: #8a97a3;
+    font-weight: 600;
+    font-size: 11px;
+    letter-spacing: 0.02em;
+}
+
+.capability-option {
+    display: flex;
+    width: 100%;
+    min-height: 38px;
+    padding: 5px 9px;
+    color: #223243;
+    text-align: left;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    outline: none;
+    align-items: center;
+}
+
+.capability-option:hover,
+.capability-option.active {
+    background: #edf5fb;
+}
+
+.capability-option.selected {
+    background: #f4f8fb;
+}
+
+.capability-option-icon {
+    display: grid;
+    flex: 0 0 28px;
+    width: 28px;
+    height: 28px;
+    margin-right: 8px;
+    font-size: 14px;
+    border-radius: 7px;
+    place-items: center;
+}
+
+.capability-option-icon.skill {
+    color: #8455c5;
+    background: #f0e8fb;
+}
+
+.capability-option-icon.tool {
+    color: #3479a8;
+    background: #e5f1f8;
+}
+
+.capability-option-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-size: 13px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.capability-selected-mark {
+    flex: 0 0 auto;
+    margin-left: 8px;
+    color: #6b879d;
+    font-size: 11px;
+}
+
+.capability-state {
+    display: flex;
+    min-height: 76px;
+    padding: 16px;
+    color: #8b98a4;
+    font-size: 12px;
+    text-align: center;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+}
+
+.capability-state.error {
+    color: #b35d5d;
+}
+
+.capability-retry {
+    padding: 4px 10px;
+    margin-top: 8px;
+    color: #427fa8;
+    cursor: pointer;
+    background: #f3f8fb;
+    border: 1px solid #c9dce8;
+    border-radius: 6px;
+}
+
+.selected-capabilities {
+    display: flex;
+    height: 32px;
+    padding: 5px 10px 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+    gap: 6px;
+    align-items: center;
+}
+
+.selected-capability-tag {
+    display: inline-flex;
+    flex: 0 0 auto;
+    max-width: 260px;
+    height: 25px;
+    padding: 0 4px 0 8px;
+    color: #355b78;
+    font-size: 12px;
+    background: #edf5fb;
+    border: 1px solid #cfe0ec;
+    border-radius: 7px;
+    align-items: center;
+    gap: 5px;
+}
+
+.selected-capability-name {
+    max-width: 205px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.selected-capability-remove {
+    display: grid;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    color: #8295a4;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 4px;
+    place-items: center;
+}
+
+.selected-capability-remove:hover {
+    color: #344f63;
+    background: rgba(87, 123, 149, 0.12);
 }
 
 .composer {
@@ -1450,7 +2075,12 @@ onBeforeUnmount(() => {
     background: transparent;
     border: 0;
     outline: none;
-    font-size: 13px;
+}
+
+.composer-input.has-capabilities {
+    height: 30px;
+    padding-top: 2px;
+    padding-bottom: 2px;
 }
 
 .composer-input::placeholder {
@@ -1543,6 +2173,23 @@ onBeforeUnmount(() => {
 
     .composer-wrapper {
         padding: 8px;
+    }
+
+    .capability-picker {
+        right: 8px;
+        left: 8px;
+    }
+
+    .capability-picker-body {
+        max-height: 210px;
+    }
+
+    .selected-capability-tag {
+        max-width: 190px;
+    }
+
+    .selected-capability-name {
+        max-width: 135px;
     }
 }
 
