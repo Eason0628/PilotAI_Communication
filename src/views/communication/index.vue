@@ -8,7 +8,8 @@
                 </div>
 
                 <a-tooltip title="收起历史会话">
-                    <button class="icon-button small sidebar-toggle-button" aria-label="收起历史会话" @click="toggleSidebar">
+                    <button class="icon-button small sidebar-toggle-button" aria-label="收起历史会话"
+                        @click="toggleSidebar">
                         <ArrowLeftOutlined />
                     </button>
                 </a-tooltip>
@@ -264,8 +265,8 @@
 
                     <textarea ref="composerInputRef" v-model="inputText" class="composer-input"
                         :class="{ 'has-capabilities': selectedCapabilities.length > 0 }"
-                        placeholder="我是英特仿真助手，请输入 CAE 仿真需求" @input="handleComposerInput" @blur="handleComposerBlur"
-                        @keydown="handleInputKeydown" />
+                        placeholder="我是英特仿真助手，请输入 CAE 仿真需求" @input="handleComposerInput"
+                        @blur="handleComposerBlur" @keydown="handleInputKeydown" />
 
                     <div class="composer-actions">
                         <a-tooltip title="语音功能待接入">
@@ -278,7 +279,19 @@
                             Enter 发送，Shift+Enter 换行
                         </span>
 
-                        <a-tooltip :title="socketState === 'CONNECTED'
+                        <!--
+                            服务端确认当前会话 RUNNING 后，发送按钮位置切换为“停止生成”。
+                            点击后立即禁用，直到 response.stopped / stream_end / IDLE 等结束事件到达。
+                        -->
+                        <a-tooltip v-if="showStopButton"
+                            :title="isCurrentSessionStopPending ? '正在停止...' : '停止生成'">
+                            <button class="stop-button" :disabled="isCurrentSessionStopPending"
+                                @click="stopGeneration">
+                                <StopOutlined />
+                            </button>
+                        </a-tooltip>
+
+                        <a-tooltip v-else :title="socketState === 'CONNECTED'
                             ? '发送'
                             : '发送时将自动重新连接'
                             ">
@@ -317,6 +330,7 @@ import {
     CloseOutlined,
     ThunderboltOutlined,
     ToolOutlined,
+    StopOutlined,
 } from '@ant-design/icons-vue'
 import PilotLoginModal from '../../components/PilotLoginModal.vue'
 import {
@@ -364,6 +378,18 @@ const socketState = ref('DISCONNECTED')
 const sessionListLoading = ref(false)
 const detailLoading = ref(false)
 const sendingBySession = ref({})
+
+/**
+ * 停止生成状态按 session_key 隔离，支持多个会话同时运行：
+ * - stoppableBySession：只有收到服务端 RUNNING 后才置为 true；
+ * - stopPendingBySession：用户点击停止后立即置为 true，防止重复点击；
+ * - generationMessageIdBySession：记录 response.stop 需要使用的 message_id。
+ */
+const stoppableBySession = ref({})
+const stopPendingBySession = ref({})
+const generationMessageIdBySession = ref({})
+const generationRequestMessageIdBySession = ref({})
+
 const creatingSession = ref(false)
 const loginModalOpen = ref(false)
 const loginRequired = ref(false)
@@ -425,6 +451,24 @@ const isCurrentSessionSending = computed(() => {
     return Boolean(sendingBySession.value[sessionKey])
 })
 
+const showStopButton = computed(() => {
+    const sessionKey = activeSessionKey.value
+    if (!sessionKey) {
+        return false
+    }
+
+    return Boolean(stoppableBySession.value[sessionKey])
+})
+
+const isCurrentSessionStopPending = computed(() => {
+    const sessionKey = activeSessionKey.value
+    if (!sessionKey) {
+        return false
+    }
+
+    return Boolean(stopPendingBySession.value[sessionKey])
+})
+
 function capabilityMatches(item) {
     const query = capabilitySearchText.value.trim().toLowerCase()
     if (!query) {
@@ -475,6 +519,139 @@ function setSessionSending(sessionKey, isSending) {
     }
 
     delete sendingBySession.value[sessionKey]
+}
+
+function setGenerationMessageId(sessionKey, messageId) {
+    if (!sessionKey || !messageId) {
+        return
+    }
+
+    generationMessageIdBySession.value[sessionKey] = messageId
+}
+
+function setGenerationRequestMessageId(sessionKey, messageId) {
+    if (!sessionKey || !messageId) {
+        return
+    }
+
+    generationRequestMessageIdBySession.value[sessionKey] = messageId
+}
+
+function isCurrentGenerationEvent(sessionKey, messageId) {
+    if (!sessionKey || !messageId) {
+        return true
+    }
+
+    const requestMessageId =
+        generationRequestMessageIdBySession.value[sessionKey]
+    const serverMessageId =
+        generationMessageIdBySession.value[sessionKey]
+
+    if (!requestMessageId && !serverMessageId) {
+        return true
+    }
+
+    return (
+        messageId === requestMessageId ||
+        messageId === serverMessageId
+    )
+}
+
+function markSessionStoppable(sessionKey, messageId) {
+    if (!sessionKey) {
+        return
+    }
+
+    if (messageId) {
+        setGenerationMessageId(sessionKey, messageId)
+    }
+
+    stoppableBySession.value[sessionKey] = true
+    delete stopPendingBySession.value[sessionKey]
+}
+
+function setStopPending(sessionKey, pending) {
+    if (!sessionKey) {
+        return
+    }
+
+    if (pending) {
+        stopPendingBySession.value[sessionKey] = true
+        return
+    }
+
+    delete stopPendingBySession.value[sessionKey]
+}
+
+function finishStreamingForSession(sessionKey, messageId = null) {
+    if (!sessionKey || activeSessionKey.value !== sessionKey) {
+        return
+    }
+
+    let matched = false
+
+    if (messageId) {
+        const target = messages.value.find(
+            (item) => item.local_key === `agent-${messageId}`,
+        )
+
+        if (target) {
+            target.streaming = false
+            matched = true
+        }
+    }
+
+    // response.stop 的 message_id 可能是请求消息 ID，而 Agent delta 使用的是
+    // 服务端 Agent 消息 ID。没有精确匹配时，结束当前会话所有流式光标。
+    if (!matched) {
+        messages.value.forEach((item) => {
+            if (item.role === 'agent' && item.streaming) {
+                item.streaming = false
+            }
+        })
+    }
+}
+
+/**
+ * response.stopped / stream_end：
+ * 立即隐藏“停止生成”、结束流式光标，但先不释放发送锁。
+ * 正常 cancelled 流程继续等待 IDLE，避免上一轮迟到的 IDLE
+ * 把下一轮发送状态错误清掉。
+ */
+function finishStopPresentation(sessionKey, messageId = null) {
+    if (!sessionKey) {
+        return
+    }
+
+    if (!isCurrentGenerationEvent(sessionKey, messageId)) {
+        return
+    }
+
+    delete stoppableBySession.value[sessionKey]
+    delete stopPendingBySession.value[sessionKey]
+    finishStreamingForSession(sessionKey, messageId)
+}
+
+/**
+ * IDLE / final / error / not_running：
+ * 本轮生成真正完成，释放发送锁并清理 message_id。
+ */
+function finishGeneration(sessionKey, messageId = null) {
+    if (!sessionKey) {
+        return
+    }
+
+    if (!isCurrentGenerationEvent(sessionKey, messageId)) {
+        return
+    }
+
+    delete stoppableBySession.value[sessionKey]
+    delete stopPendingBySession.value[sessionKey]
+    delete generationMessageIdBySession.value[sessionKey]
+    delete generationRequestMessageIdBySession.value[sessionKey]
+
+    setSessionSending(sessionKey, false)
+    finishStreamingForSession(sessionKey, messageId)
 }
 
 function normalizeHistoryMessages(historyMessages) {
@@ -921,7 +1098,7 @@ function updateSessionStatus(sessionKey, status) {
     if (status === 'RUNNING') {
         setSessionSending(sessionKey, true)
     } else if (status === 'IDLE') {
-        setSessionSending(sessionKey, false)
+        finishGeneration(sessionKey)
     }
 
     if (activeSessionKey.value === sessionKey) {
@@ -952,25 +1129,87 @@ function ensureStreamingAgentMessage(event) {
 }
 
 function handleSocketMessage(event) {
+    const eventSessionKey = event.session_key
+
     if (event.type === 'session.status.changed') {
-        updateSessionStatus(event.session_key, event.status)
+        // 停止按钮严格以服务端 RUNNING 事件为准，不使用 sendMessage 中本地乐观 RUNNING。
+        if (event.status === 'RUNNING') {
+            markSessionStoppable(eventSessionKey, event.message_id)
+        } else if (event.status === 'IDLE') {
+            finishGeneration(eventSessionKey, event.message_id)
+        }
+
+        updateSessionStatus(eventSessionKey, event.status)
         return
     }
 
-    // final / error 即使来自后台会话，也要先释放该会话自己的发送状态。
-    // 消息内容仍只渲染当前选中的会话，后台会话切回时再查询完整历史。
-    if (event.type === 'agent.message.final' && event.session_key) {
-        setSessionSending(event.session_key, false)
+    /**
+     * Agent 开始输出后，如果服务端使用了与 message.send 不同的 message_id，
+     * 这里使用服务端事件中的 ID 覆盖，保证 response.stop 使用最新的权威 ID。
+     */
+    if (
+        event.type === 'agent.message.delta' &&
+        eventSessionKey &&
+        event.message_id
+    ) {
+        setGenerationMessageId(eventSessionKey, event.message_id)
     }
 
-    if (event.type === 'error' && event.session_key) {
-        setSessionSending(event.session_key, false)
+    /**
+     * 服务端确认停止：
+     * - cancelled：立即隐藏停止按钮并停止流式光标，等待后续 IDLE 再释放发送锁；
+     * - not_running：服务端已经没有任务，直接按生成完成处理。
+     */
+    if (event.type === 'response.stopped') {
+        const stopStatus = String(event.status ?? '').toLowerCase()
+
+        if (stopStatus === 'not_running') {
+            finishGeneration(eventSessionKey, event.message_id)
+        } else {
+            finishStopPresentation(eventSessionKey, event.message_id)
+        }
+
+        if (activeSessionKey.value === eventSessionKey) {
+            scrollToBottom()
+        }
+
+        return
+    }
+
+    /**
+     * stream_end 只负责结束本轮流式展示并隐藏停止按钮。
+     * cancelled 流程仍等待 session.status.changed=IDLE 才允许下一条发送。
+     */
+    if (event.type === 'stream_end') {
+        finishStopPresentation(eventSessionKey, event.message_id)
+        return
+    }
+
+    // final / error 即使来自后台会话，也要先释放该会话自己的发送/停止状态。
+    // 消息内容仍只渲染当前选中的会话，后台会话切回时再查询完整历史。
+    if (event.type === 'agent.message.final' && eventSessionKey) {
+        finishGeneration(eventSessionKey, event.message_id)
+    }
+
+    if (event.type === 'error' && eventSessionKey) {
+        const errorStatus = String(
+            event.status ?? event.code ?? '',
+        ).toLowerCase()
+
+        // response.stop 与真实任务状态发生竞态时，后端可能返回 not_running。
+        // 这代表任务已经结束，不作为异常提示用户。
+        if (errorStatus === 'not_running') {
+            finishGeneration(eventSessionKey, event.message_id)
+            return
+        }
+
+        finishGeneration(eventSessionKey, event.message_id)
     }
 
     // 当前页面只渲染选中会话。其他会话切回时再查询完整历史。
     if (
-        event.session_key &&
-        event.session_key !== activeSessionKey.value
+        eventSessionKey &&
+        eventSessionKey !== activeSessionKey.value
     ) {
         return
     }
@@ -983,23 +1222,16 @@ function handleSocketMessage(event) {
         return
     }
 
-    if (event.type === 'stream_end') {
-        const target = messages.value.find(
-            (item) => item.local_key === `agent-${event.message_id}`,
-        )
-        if (target) {
-            target.streaming = false
-        }
-        return
-    }
-
     if (event.type === 'agent.message.final') {
         const target = ensureStreamingAgentMessage(event)
 
         // final 是服务端最终权威文本，直接覆盖 delta 累积结果。
         target.content = event.content
         target.streaming = false
-        setSessionSending(event.session_key ?? activeSessionKey.value, false)
+        finishGeneration(
+            eventSessionKey ?? activeSessionKey.value,
+            event.message_id,
+        )
         scrollToBottom()
 
         // 不重新查询详情驱动本次消息渲染，只静默刷新左侧列表。
@@ -1008,7 +1240,22 @@ function handleSocketMessage(event) {
     }
 
     if (event.type === 'error') {
-        setSessionSending(event.session_key ?? activeSessionKey.value, false)
+        const errorStatus = String(
+            event.status ?? event.code ?? '',
+        ).toLowerCase()
+
+        if (errorStatus === 'not_running') {
+            finishGeneration(
+                eventSessionKey ?? activeSessionKey.value,
+                event.message_id,
+            )
+            return
+        }
+
+        finishGeneration(
+            eventSessionKey ?? activeSessionKey.value,
+            event.message_id,
+        )
         message.error(
             typeof event.message === 'string'
                 ? event.message
@@ -1178,6 +1425,14 @@ async function sendMessage() {
         inputText.value = ''
         clearCapabilitySelection()
         setSessionSending(sessionKey, true)
+
+        // 保存 message.send 的原始 ID。
+        // generationMessageId 作为 response.stop 的当前目标；
+        // generationRequestMessageId 用于识别后续迟到的旧事件，防止串轮次。
+        setGenerationRequestMessageId(sessionKey, clientMessageId)
+        setGenerationMessageId(sessionKey, clientMessageId)
+        setStopPending(sessionKey, false)
+
         updateSessionStatus(sessionKey, 'RUNNING')
         followBottom.value = true
         scrollToBottom(true)
@@ -1190,6 +1445,7 @@ async function sendMessage() {
             model_id: selectedModelId,
             capabilities_selection: capabilitiesSelection,
         }
+
         pilotSocket.send(payload)
     } catch (error) {
         setSessionSending(sendingSessionKey, false)
@@ -1204,6 +1460,55 @@ async function sendMessage() {
             error instanceof Error
                 ? error.message
                 : '消息发送失败。',
+        )
+    }
+}
+
+async function stopGeneration() {
+    const sessionKey = activeSessionKey.value
+
+    if (
+        !sessionKey ||
+        !stoppableBySession.value[sessionKey] ||
+        stopPendingBySession.value[sessionKey]
+    ) {
+        return
+    }
+
+    const messageId = generationMessageIdBySession.value[sessionKey]
+
+    if (!messageId) {
+        // 理论上发送消息时已经保存 clientMessageId；
+        // 如果后端恢复了一个没有 message_id 的 RUNNING 历史会话，则不能构造 stop 请求。
+        message.warning('当前生成任务缺少 message_id，暂时无法停止。')
+        return
+    }
+
+    // 用户点击后立即禁用停止按钮，避免重复发送 response.stop。
+    setStopPending(sessionKey, true)
+
+    try {
+        await ensureSocketConnected()
+
+        pilotSocket.send({
+            type: 'response.stop',
+            session_key: sessionKey,
+            message_id: messageId,
+        })
+    } catch (error) {
+        // 请求在本地都没有成功发出去时允许用户再次点击。
+        setStopPending(sessionKey, false)
+
+        if (isUnauthorizedError(error)) {
+            sessionStorage.removeItem(STORAGE_KEYS.accessToken)
+            openLogin(true)
+            return
+        }
+
+        message.error(
+            error instanceof Error
+                ? error.message
+                : '停止生成请求发送失败。',
         )
     }
 }
@@ -1339,8 +1644,13 @@ onMounted(() => {
         socketState.value = state
 
         if (state === 'DISCONNECTED') {
-            // 保持与原逻辑一致：连接断开后释放本地发送锁，避免会话永久不可发送。
+            // 连接断开后释放本地锁，并清理停止生成的临时状态，
+            // 避免 Qt WebEngine / WebSocket 重连后残留旧的停止按钮。
             sendingBySession.value = {}
+            stoppableBySession.value = {}
+            stopPendingBySession.value = {}
+            generationMessageIdBySession.value = {}
+            generationRequestMessageIdBySession.value = {}
         }
     })
 
@@ -1883,12 +2193,12 @@ onBeforeUnmount(() => {
     justify-content: space-between;
 }
 
-.capability-picker-header>span {
+.capability-picker-header > span {
     font-weight: 600;
     font-size: 13px;
 }
 
-.capability-picker-header>small {
+.capability-picker-header > small {
     color: #98a4af;
     font-size: 11px;
 }
@@ -1900,7 +2210,7 @@ onBeforeUnmount(() => {
     overscroll-behavior: contain;
 }
 
-.capability-group+.capability-group {
+.capability-group + .capability-group {
     margin-top: 8px;
 }
 
@@ -2095,7 +2405,8 @@ onBeforeUnmount(() => {
 }
 
 .composer-icon-button,
-.send-button {
+.send-button,
+.stop-button {
     display: grid;
     width: 31px;
     height: 31px;
@@ -2136,6 +2447,26 @@ onBeforeUnmount(() => {
     font-size: 25px;
 }
 
+.stop-button {
+    color: #fff;
+    font-size: 16px;
+    cursor: pointer;
+    background: #5f6f7e;
+    transition:
+        background-color 0.2s ease,
+        opacity 0.2s ease;
+}
+
+.stop-button:hover:not(:disabled) {
+    background: #4f5f6d;
+}
+
+.stop-button:disabled {
+    color: #d6dde3;
+    cursor: not-allowed;
+    background: #9aa7b2;
+}
+
 @keyframes blink {
 
     0%,
@@ -2157,8 +2488,8 @@ onBeforeUnmount(() => {
 
 @media (max-width: 600px) {
     .session-sidebar {
-        flex-basis: 120px;
-        width: 120px;
+        flex-basis: 100px;
+        width: 100px;
         padding-left: 6px;
         padding-right: 6px;
     }
